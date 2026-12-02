@@ -19,7 +19,10 @@ class NexthinkError(Exception):
         if self.status == 401:
             return "Authentication failed: check NEXTHINK_CLIENT_ID and NEXTHINK_CLIENT_SECRET and that the API credential is enabled."
         if self.status == 403:
-            return "Access denied: the API credential probably lacks permission to run NQL queries (unverified: see README)."
+            return "Access denied: the API credential probably lacks permission to run NQL API queries."
+        if self.status == 404:
+            return ("Not found: Nexthink probably has no saved query with this ID (ask a Nexthink admin to create it, or "
+                    "fix the catalog), or NEXTHINK_BASE_URL is wrong.")
         if self.status == 429:
             return "Throttled by Nexthink; retry later or narrow the query."
         return None

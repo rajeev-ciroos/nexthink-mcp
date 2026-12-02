@@ -8,9 +8,8 @@ from .context import LATENCY, AppContext
 
 def register(mcp: FastMCP, ctx: AppContext) -> None:
     @mcp.tool(description=(
-        "Verify configuration, authentication and saved-query access (gets a token, runs the small saved query that counts devices "
-        "per site) and list the saved-query IDs the other tools use. Run this first if other tools fail; a failure names the "
-        "call that failed and what Nexthink answered. Never returns secrets. Read-only. Limits: one query, at most one row per site. " + LATENCY
+        "Verify configuration, authentication and NQL API access: gets a token and runs the catalog's health-check saved "
+        "query. Run this first if other tools fail. Read-only. Limits: 1 row. " + LATENCY
     ))
     async def check_connection() -> dict:
         s = ctx.settings
@@ -19,7 +18,7 @@ def register(mcp: FastMCP, ctx: AppContext) -> None:
             result["status"] = "not_configured"
             return result
         try:
-            result.update(await ctx.client.check())
+            result.update(await ctx.client.check(ctx.catalog.health_check_query_id))
             result["status"] = "ok"
         except (NexthinkError, ConfigError) as exc:
             result["status"] = "error"

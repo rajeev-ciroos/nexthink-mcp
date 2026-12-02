@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "nexthink-mcp"
 version = "0.1.0"
-description = "Read-only MCP server for Nexthink (digital employee experience): devices, applications, crashes and experience summaries via NQL"
+description = "Read-only MCP server for Nexthink (digital employee experience): runs an allowlisted catalog of saved NQL queries"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
