@@ -329,3 +329,7 @@ limits for your tenant.
 ## Not covered
 
 Raw NQL, Remote Actions, campaigns, alerts and any write. New data means a new saved query and catalog entry, not code.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
