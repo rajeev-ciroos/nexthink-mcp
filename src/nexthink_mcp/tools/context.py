@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ..catalog import Catalog
 from ..client import NexthinkClient
 from ..config import Settings
 
@@ -16,6 +17,7 @@ LATENCY = (
 class AppContext:
     settings: Settings
     client: NexthinkClient
+    catalog: Catalog
 
 
 def bounded(name: str, value: int, lo: int, hi: int) -> int:

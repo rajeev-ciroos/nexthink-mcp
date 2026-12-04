@@ -1,224 +1,124 @@
 import httpx
 import pytest
 
-from nexthink_mcp import client as C
-from nexthink_mcp.client import SAVED_QUERIES, NexthinkClient, _error_from_response
-from nexthink_mcp.config import Settings
-from nexthink_mcp.errors import ConfigError, NexthinkError
-from tests.fakes import SETTINGS, FakeNexthink, boot_event, crash_event, device_row, make, run
-
-DEVICES, COUNTS, INSTALLS = "#ciroos_devices", "#ciroos_device_counts_by_site", "#ciroos_app_installs"
-CRASHES, BOOTS, APPS = "#ciroos_crashes", "#ciroos_boots", "#ciroos_device_apps"
+from nexthink_mcp.client import NexthinkClient
+from nexthink_mcp.errors import NexthinkError
+from tests.fakes import RESULTS_URL, SETTINGS, FakeNexthink, _instant, make, run
 
 
-def client_for(fake, **kw):
-    return make(fake, **kw)[1]
-
-
-def test_token_uses_basic_auth_and_is_cached():
-    fake = FakeNexthink().on("#q", [{"uid": "d"}])
-    c = client_for(fake)
-    run(c.run_saved_query("#q", None, 10))
-    run(c.run_saved_query("#q", None, 10))
-    assert fake.token_calls == 1
-    tok = fake.requests[0]
-    assert tok.url.path == "/api/v1/token" and tok.headers["authorization"].startswith("Basic ")
-    assert b"grant_type=client_credentials" in tok.content
-    assert b"s3cr3t-value" not in tok.content  # the secret travels only in the Basic header
-    assert fake.requests[1].headers["authorization"] == "Bearer tok-1"
-
-
-def test_execute_sends_a_query_id_and_parameters_never_nql_text():
-    fake = FakeNexthink().on("#q", [{"uid": "d"}])
-    run(client_for(fake).run_saved_query("#q", {"device_id": "dev-1", "n": 3}, 10))
-    assert fake.bodies() == [{"queryId": "#q", "parameters": {"device_id": "dev-1", "n": 3}}]
-    run(client_for(fake).run_saved_query("#q", None, 10))
-    assert fake.bodies()[-1] == {"queryId": "#q"}  # no empty parameters object
-    for b in fake.bodies():
-        assert "query" not in b
-
-
-def test_401_refreshes_token_once():
-    fake = FakeNexthink().on("#q", [{"uid": "d"}])
-    fake.revoke_token_once = True
-    res = run(client_for(fake).run_saved_query("#q", None, 10))
-    assert res.rows == [{"uid": "d"}] and fake.token_calls == 2
-
-
-def test_retries_on_429_then_succeeds_and_gives_up_after_max():
-    fake = FakeNexthink().on("#q", [{"uid": "d"}])
-    fake.fail_next = [429, 503]
-    assert run(client_for(fake).run_saved_query("#q", None, 10)).rows
+def test_execute_sends_query_id_to_v2_and_truncates():
     fake = FakeNexthink()
-    fake.fail_next = [429] * 10
-    with pytest.raises(NexthinkError) as e:
-        run(client_for(fake).run_saved_query("#q", None, 10))
-    assert e.value.status == 429 and "Throttled" in str(e.value)
+    fake.rows["#health"] = [{"n": i} for i in range(5)]
+    _, client = make(fake)
+    res = run(client.execute("#health", None, 3))
+    assert fake.bodies("/api/v2/nql/execute") == [{"queryId": "#health"}]
+    assert res.truncated and len(res.rows) == 3 and res.total_rows == 5
+    assert res.executed_query == "devices | list n" and res.executed_at == "2026-11-17T12:00:00"
+    fake.rows["#crashes_by_app"] = []
+    run(client.execute("#crashes_by_app", {"app": "Zoom"}, 1))
+    assert fake.bodies("/api/v2/nql/execute")[-1] == {"queryId": "#crashes_by_app", "parameters": {"app": "Zoom"}}
 
 
-def test_error_names_the_step_and_keeps_the_body():
-    fake = FakeNexthink()
-    fake.fail_next = [400]
-    with pytest.raises(NexthinkError) as e:
-        run(client_for(fake).run_saved_query("#q", None, 10))
-    assert e.value.code == "BUSY" and "busy" in str(e.value) and "execute #q" in str(e.value)
-
-
-@pytest.mark.parametrize("status,body,code,text", [
-    (400, {"code": "VALIDATION", "message": "request.queryId: must not be blank"}, "VALIDATION", "must not be blank"),
-    (400, {"title": "Bad Request", "detail": "queryId is required"}, "Bad Request", "queryId is required"),
-    (400, {"error": "invalid", "errors": [{"message": "a is bad"}, {"message": "b is bad"}]}, "invalid", "a is bad; b is bad"),
-    (400, None, "unknown", "plain text failure"),
-])
-def test_error_body_shapes(status, body, code, text):
-    resp = httpx.Response(status, json=body) if body is not None else httpx.Response(status, text="plain text failure")
-    err = _error_from_response(resp, "execute #q")
-    assert err.code == code and text in err.message and err.message.startswith("execute #q: ")
-
-
-def test_token_failure_is_labelled_as_the_token_step():
-    fake = FakeNexthink()
-    fake.token_status = 400
-    with pytest.raises(NexthinkError, match="token request: token endpoint said no") as e:
-        run(client_for(fake).run_saved_query("#q", None, 10))
-    assert e.value.code == "invalid_request"
-
-
-def test_the_fake_tenant_refuses_a_missing_query_id_like_the_real_one():
-    fake = FakeNexthink()
-    resp = httpx.Client(transport=httpx.MockTransport(fake)).post("https://nx.test/api/v1/nql/execute", json={"query": "devices | list uid"})
-    assert resp.status_code == 400 and "queryId: must not be blank" in resp.text
-
-
-def test_not_configured_and_bad_url():
-    with pytest.raises(ConfigError, match="NEXTHINK_CLIENT_SECRET"):
-        run(NexthinkClient(Settings(base_url="https://x", client_id="a")).run_saved_query("#q", None, 1))
-    with pytest.raises(ConfigError, match="http"):
-        run(NexthinkClient(Settings(base_url="ftp://x", client_id="a", client_secret="b")).run_saved_query("#q", None, 1))
-
-
-def test_truncation_is_detected_with_the_extra_row():
-    fake = FakeNexthink().on("#q", [{"uid": str(i)} for i in range(11)])
-    res = run(client_for(fake).run_saved_query("#q", None, 10))
-    assert res.truncated and len(res.rows) == 10
-    fake = FakeNexthink().on("#q", [{"uid": str(i)} for i in range(10)])
-    assert not run(client_for(fake).run_saved_query("#q", None, 10)).truncated
-    fake = FakeNexthink().on("#q", [{"uid": str(i)} for i in range(C.EXECUTE_ROW_LIMIT)])  # a result at the API cap may be cut off
-    assert run(client_for(fake).run_saved_query("#q", None, 500)).truncated
-
-
-def test_row_limit_guard_for_sync_calls():
+def test_execute_rejects_max_rows_outside_nexthink_limit():
+    _, client = make(FakeNexthink())
     with pytest.raises(ValueError):
-        run(client_for(FakeNexthink())._execute("#q", None, C.EXECUTE_ROW_LIMIT))
+        run(client.execute("#health", None, 1001))
 
 
-@pytest.mark.parametrize("query_id", ["", "  ", "#a b", "#x'; drop", "#" + "a" * 101, "devices | list uid"])
-def test_bad_query_ids_are_rejected_before_any_request(query_id):
+def test_error_detail_comes_from_embedded_errors_and_404_hint():
+    _, client = make(FakeNexthink())
+    with pytest.raises(NexthinkError) as exc:
+        run(client.execute("", None, 1))
+    assert exc.value.status == 400 and "queryId: must not be blank" in str(exc.value)
+    with pytest.raises(NexthinkError) as exc:
+        run(client.execute("#missing", None, 1))
+    assert exc.value.status == 404 and "saved query" in exc.value.hint
+
+
+def test_token_is_cached_refreshed_on_401_and_retries_busy():
     fake = FakeNexthink()
-    with pytest.raises(ValueError, match="query_id"):
-        run(client_for(fake).run_saved_query(query_id, None, 5))
-    assert not fake.requests
+    _, client = make(fake)
+    run(client.execute("#health", None, 1))
+    run(client.execute("#health", None, 1))
+    assert fake.token_calls == 1
+    fake.revoke_token_once = True
+    run(client.execute("#health", None, 1))
+    assert fake.token_calls == 2
+    fake.fail_next = [503, 429]
+    assert run(client.execute("#health", None, 1)).rows == [{"n": 1}]
+    fake.fail_next = [503] * 4
+    with pytest.raises(NexthinkError) as exc:
+        run(client.execute("#health", None, 1))
+    assert exc.value.status == 503
 
 
-@pytest.mark.parametrize("params", [{"a b": 1}, {"a": None}, {"a": [1]}, {"a": "x" * 201}, {str(i): 1 for i in range(21)}])
-def test_bad_parameters_are_rejected_before_any_request(params):
+def test_export_polls_downloads_csv_without_bearer_and_truncates():
     fake = FakeNexthink()
-    with pytest.raises(ValueError, match="parameters"):
-        run(client_for(fake).run_saved_query("#q", params, 5))
-    assert not fake.requests
+    fake.csv = "application.name,crashes\r\nZoom,3\r\nTeams,1\r\nOutlook,0\r\n"
+    _, client = make(fake)
+    res = run(client.export("#health", None, 2))
+    assert res.rows == [{"application.name": "Zoom", "crashes": "3"}, {"application.name": "Teams", "crashes": "1"}]
+    assert res.truncated and res.total_rows == 3
+    assert len([r for r in fake.requests if r.url.path == "/api/v1/nql/status/abc"]) == 3
+    download = next(r for r in fake.requests if r.url.host == "files.test")
+    assert "authorization" not in download.headers and str(download.url) == RESULTS_URL
 
 
-def test_filters_run_here_not_in_nexthink_and_use_the_right_saved_query():
-    fake = FakeNexthink().on(DEVICES, [
-        device_row("d1", "CHI-LT-0001"), device_row("d2", "CHI-LT-0002", **{"operating_system.name": "macOS"}),
-        device_row("d3", "AUS-LT-0003", **{"site.name": "Austin Office"})])
-    page = run(client_for(fake).list_devices(name_contains=" chi ", site="chicago", os_name="WINDOWS", user=None, limit=5))
-    assert [d["deviceId"] for d in page.items] == ["d1"] and not page.truncated
-    assert fake.bodies() == [{"queryId": DEVICES}]  # one request, no filter sent
-    assert any(r.url.path == "/api/v1/nql/export" for r in fake.requests)  # devices come through the export flow
-
-
-def test_list_devices_truncates_at_limit_and_sorts_by_name():
-    fake = FakeNexthink().on(DEVICES, [device_row(f"d{i}", f"N-{9 - i}") for i in range(4)])
-    page = run(client_for(fake).list_devices(name_contains=None, site=None, os_name=None, user=None, limit=2))
-    assert [d["deviceName"] for d in page.items] == ["N-6", "N-7"] and page.truncated
-
-
-def test_query_id_overrides_from_settings_and_optional_queries_are_off_by_default():
-    fake = FakeNexthink().on("#acme_devices", [device_row()])
-    settings = Settings(base_url="https://nx.test", client_id="a", client_secret="b", query_ids={"devices": "#acme_devices"})
-    c = client_for(fake, settings=settings)
-    assert run(c.list_devices(name_contains=None, site=None, os_name=None, user=None, limit=5)).items
-    assert fake.queries() == ["#acme_devices"]
-    assert "device_apps" not in c.query_ids() and c.query_ids()["devices"] == "#acme_devices"
-    with pytest.raises(ValueError, match="NEXTHINK_QUERY_ID_DEVICE_APPS"):
-        run(c._saved("device_apps", 10, {"device_id": "x"}))
-    enabled = client_for(FakeNexthink(), settings=Settings(base_url="https://nx.test", client_id="a", client_secret="b",
-                                                           query_ids={"device_apps": "#acme_apps"}))
-    assert enabled.query_ids()["device_apps"] == "#acme_apps"
-
-
-def test_export_flow_polls_then_downloads_without_bearer():
-    fake = FakeNexthink().on(BOOTS, [boot_event(), boot_event(device="dev-2")])
-    res = run(client_for(fake)._export(BOOTS, None, 100))
-    assert len(res.rows) == 2 and not res.truncated
-    paths = [r.url.path for r in fake.requests if r.url.host == "nx.test"]
-    assert paths.count("/api/v1/nql/status/abc") == 3
-    download = fake.requests[-1]
-    assert download.url.host == "files.test" and "authorization" not in download.headers  # no token to the pre-signed host
-    assert fake.bodies() == [{"queryId": BOOTS}]
-
-
-def test_export_results_may_be_csv():
-    fake = FakeNexthink().on(BOOTS, [boot_event(secs=41.5), boot_event(device="dev-2", secs=90.0)])
-    fake.csv_results = True
-    res = run(client_for(fake)._export(BOOTS, None, 100))
-    assert [r["device.uid"] for r in res.rows] == ["dev-1", "dev-2"]
-    assert res.rows[0]["boot.duration_s"] == "41.5"  # CSV values stay text...
-    assert C._num(res.rows[0]["boot.duration_s"]) == 41.5 and C._num("12") == 12 and C._num("n/a") is None  # ...numbers are converted where needed
-
-
-def test_csv_results_flow_through_to_the_typed_methods():
-    fake = FakeNexthink().on(DEVICES, [device_row("d1", "CHI-LT-0001")]).on(INSTALLS, [
-        {"application.name": "Zoom", "application.publisher": "Z", "application.version": "6.2.0", "devices": "40"},
-        {"application.name": "Zoom", "application.publisher": "Z", "application.version": "6.1.5", "devices": "60"}])
-    fake.csv_results = True
-    c = client_for(fake)
-    assert run(c.list_devices(name_contains=None, site=None, os_name=None, user=None, limit=5)).items[0]["deviceId"] == "d1"
-    apps = run(c.list_applications(name_contains=None, limit=5))
-    assert [(a["appVersion"], a["devices"]) for a in apps.items] == [("6.1.5", 60), ("6.2.0", 40)]
-
-
-def test_export_error_status_and_timeout_and_bad_url():
+def test_personal_data_is_dropped_from_execute_and_export_rows():
     fake = FakeNexthink()
-    fake.status_script = [{"status": "ERROR", "errorDescription": "too big"}]
-    with pytest.raises(NexthinkError, match="too big"):
-        run(client_for(fake)._export("#q", None, 10))
+    fake.rows["#health"] = [{
+        "device.name": "PC1", "user.name": "a@b", "user_upn": "a@b", "device.login.last_login_user_name": "x",
+        "device.public_ip.ip_address": "192.0.2.1", "connection.event.destination.ip_address": "192.0.2.2",
+        "device.location.site": "SITE_A", "m_users_with_errors_": "3",
+    }]
+    fake.csv = "device.name,user_name,user.ad.full_name,device.location.site\r\nPC1,x,X Y,SITE_A\r\n"
+    _, client = make(fake)
+    assert run(client.execute("#health", None, 1)).rows == [{
+        "device.name": "PC1", "connection.event.destination.ip_address": "192.0.2.2",
+        "device.location.site": "SITE_A", "m_users_with_errors_": "3",
+    }]
+    assert run(client.export("#health", None, 1)).rows == [{"device.name": "PC1", "device.location.site": "SITE_A"}]
+
+
+@pytest.mark.parametrize(("status", "code"), [
+    ({"status": "ERROR", "errorDescription": "boom"}, "EXPORT_FAILED"),
+    ({"status": "WEIRD"}, "EXPORT_UNEXPECTED_STATUS"),
+    ({"status": "COMPLETED", "resultsFileUrl": "http://files.test/x"}, "EXPORT_BAD_URL"),
+    ({"status": "COMPLETED"}, "EXPORT_BAD_URL"),
+])
+def test_export_failure_states(status, code):
+    fake = FakeNexthink()
+    fake.status_script = [status]
+    _, client = make(fake)
+    with pytest.raises(NexthinkError) as exc:
+        run(client.export("#health", None, 10))
+    assert exc.value.code == code
+    assert not any(r.url.host == "files.test" for r in fake.requests)
+
+
+def test_export_times_out():
     fake = FakeNexthink()
     fake.status_script = [{"status": "IN_PROGRESS"}]
-    with pytest.raises(NexthinkError) as e:
-        run(client_for(fake, export_timeout_s=0)._export("#q", None, 10))
-    assert e.value.code == "EXPORT_TIMEOUT"
+    client = NexthinkClient(SETTINGS, transport=httpx.MockTransport(fake), sleep=_instant, poll_interval_s=0, export_timeout_s=0)
+    with pytest.raises(NexthinkError) as exc:
+        run(client.export("#health", None, 10))
+    assert exc.value.code == "EXPORT_TIMEOUT"
+
+
+def test_export_refuses_oversized_results_file(monkeypatch):
+    monkeypatch.setattr("nexthink_mcp.client.EXPORT_MAX_BYTES", 10)
     fake = FakeNexthink()
-    fake.status_script = [{"status": "COMPLETED", "resultsFileUrl": "file:///etc/passwd"}]
-    with pytest.raises(NexthinkError) as e:
-        run(client_for(fake)._export("#q", None, 10))
-    assert e.value.code == "EXPORT_BAD_URL"
+    fake.csv = "n\r\n" + "1\r\n" * 20
+    _, client = make(fake)
+    with pytest.raises(NexthinkError) as exc:
+        run(client.export("#health", None, 10))
+    assert exc.value.code == "EXPORT_TOO_LARGE"
+
+
+def test_secret_never_in_errors_or_repr():
     fake = FakeNexthink()
-    fake.status_script = [{"status": "WEIRD"}]
-    with pytest.raises(NexthinkError, match="WEIRD"):
-        run(client_for(fake)._export("#q", None, 10))
-
-
-def test_export_truncation():
-    fake = FakeNexthink().on(BOOTS, [boot_event() for _ in range(6)])
-    res = run(client_for(fake)._export(BOOTS, None, 5))
-    assert res.truncated and len(res.rows) == 5
-
-
-def test_every_saved_query_has_a_unique_hash_prefixed_id_and_only_reads():
-    ids = [q.default_id for q in SAVED_QUERIES.values()]
-    assert len(set(ids)) == len(ids) and all(i.startswith("#ciroos_") for i in ids)
-    for q in SAVED_QUERIES.values():
-        assert q.mode in ("execute", "export") and q.nql.split("\n")[0].split(" ")[0]
-        assert all(f"${p}" in q.nql for p in q.parameters)
+    fake.fail_next = [403]
+    _, client = make(fake)
+    with pytest.raises(NexthinkError) as exc:
+        run(client.execute("#health", None, 1))
+    assert "s3cr3t" not in str(exc.value) and "s3cr3t" not in repr(SETTINGS)

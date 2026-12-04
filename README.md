@@ -1,73 +1,66 @@
 # nexthink-mcp
 
-A **read-only** [MCP](https://modelcontextprotocol.io) server (official `mcp` SDK, FastMCP) that gives an AI agent such as
-Ciroos access to **Nexthink** digital-employee-experience data: devices, installed applications, application crashes and
-boot times, through the NQL API. Transports: stdio and Streamable HTTP with bearer-token auth.
+A **read-only** [MCP](https://modelcontextprotocol.io) server lets an AI agent read **Nexthink** data through the NQL
+API. It uses the official `mcp` SDK (FastMCP). It supports stdio and Streamable HTTP with bearer-token auth.
 
-There are **no write tools and no Remote Actions**. The server only ever runs **saved Nexthink queries by ID**.
+There are **no write tools and no Remote Actions**. The server only runs **saved NQL queries** that are listed in its
+catalog ([`src/nexthink_mcp/saved_queries.json`](src/nexthink_mcp/saved_queries.json)).
 
-> **Status: built and tested against [`nexthink-simulator`](../nexthink-simulator), which implements the same
-> assumptions.** The first real tenant (ExxonMobil) confirmed the token call and that **execute needs a saved-query
-> `queryId`, not NQL text**; the code now works that way. Everything else below is still unverified: read
-> [Unverified assumptions](#unverified-assumptions) and run `check_connection` first.
+> **Before use:** the bundled catalog contains a placeholder, not a real query. Replace it with approved saved queries
+> from your own tenant. See [Adding a saved query](#adding-a-saved-query).
 
-## Saved queries (an admin creates these once)
+**Compatibility:** this interface replaces the earlier device, application, and experience tools with saved-query tools.
+The `run_saved_query` response shape also changed. Existing clients must be updated.
 
-Nexthink's API only runs queries that already exist in Nexthink and are enabled for API use. The tools depend on these
-(default IDs in `SAVED_QUERIES` in `client.py`; `python scripts/print_saved_queries.py` prints them paste-ready):
+## Why a catalog
 
-| Saved query | Mode | Used by |
-|---|---|---|
-| `#ciroos_devices` | export | `list_devices`, `get_device` |
-| `#ciroos_device_counts_by_site` | execute | `check_connection`, `summarize_experience` |
-| `#ciroos_app_installs` | export | `list_applications`, `get_app_crashes`, `summarize_experience` |
-| `#ciroos_crashes` (last 30 days) | export | `get_app_crashes`, `get_device`, `summarize_experience` |
-| `#ciroos_boots` (last 30 days) | export | `get_device`, `summarize_experience` |
-| `#ciroos_device_apps` (parameter `device_id`) | execute | `get_device` installed applications. **Optional, off by default** |
+Nexthink's NQL API runs **saved queries by ID** only. Raw NQL text is rejected, and there is no API that lists saved
+queries. The catalog does two jobs:
 
-They take no parameters (except the optional one), so **filtering and aggregation happen in this server**, not in Nexthink.
-That is simple and gives the customer a fixed allow-list of what can be read, but it fetches whole inventories and
-30-day event sets on every call, so it will be slow on large estates. Once the real parameter syntax is known, narrowing
-in Nexthink is the next step.
-
-If an admin uses different IDs, set `NEXTHINK_QUERY_ID_<KEY>` (for example `NEXTHINK_QUERY_ID_DEVICES=#acme_devices`).
-To enable the optional query, set `NEXTHINK_QUERY_ID_DEVICE_APPS` to its ID.
+- **Context for the agent:** each entry says what the query returns, which parameters it takes and which fields come back.
+- **Allowlist:** the API credential can run any saved query in the tenant. This server runs only catalog IDs and checks
+  parameters before it calls Nexthink.
 
 ## Tools
 
 | Tool | Use it for |
 |---|---|
-| `check_connection` | Verify config, token and saved-query access; lists the saved-query IDs in use |
-| `run_saved_query` | Escape hatch: run any other saved query you enable, by ID, up to 500 rows |
-| `list_devices` | Find devices by name, site, OS or user; returns `deviceId` and `userId` |
-| `get_device` | One device by `deviceId`: inventory, recent boots, 14-day crash summary, installed apps if enabled |
-| `list_applications` | Installed apps with the versions in use and device counts |
-| `get_app_crashes` | Crashes of one app by version, site and OS build, plus crashing devices and the install base |
-| `summarize_experience` | Server-side aggregation of crashes and boot times by site, app, app version, OS version, network type or day |
-
-All outputs carry stable IDs (`deviceId`, `userId`, `siteId`) so results from different tools can be joined. For
-`run_saved_query` the IDs are there only if the saved query selects the `uid` fields.
+| `check_connection` | Verify config, token, and NQL API access by running the catalog's health-check query (1 row) |
+| `list_saved_queries` | The allowed queries: `queryId`, description, parameters (with examples) and fields |
+| `run_saved_query` | Run one catalog query with its parameters; up to 1,000 rows |
+| `export_saved_query` | Run one catalog query through the async export for bigger results; up to 10,000 rows, values as strings |
 
 ### Data latency and limits
 
 Every tool description says this too, so the agent sees it:
 
-- **Latency:** Nexthink data is assumed to be near-real-time but some minutes behind; the newest ~15 minutes of events may
-  be missing. Inventory fields (`lastSeen`, OS version) come from the last sync. All times are UTC.
+- **Latency:** data may be several minutes behind; the newest ~15 minutes of events may be missing. These timings are
+  assumptions and should be checked for your tenant. All times are UTC.
 - **Limits** (each result reports `truncated`; check it):
-  - `run_saved_query`: `max_rows` default 100, max 500, and never more than the synchronous API limit.
-  - `list_devices`: default 50, max 200. `list_applications`: default 100 (app, version) pairs, max 500.
-  - `get_device`: 200 installed apps, 5 boots, top 20 crash rows. `get_app_crashes`: top 50 per breakdown, `max_devices`
-    default 25, max 200, `days` max 30.
-  - `summarize_experience`: reads up to `max_rows` events per source (default 20,000, max 50,000) through the **export
-    flow**, newest first. When more exist, `truncated` is true, `truncatedSources` says which, and the **oldest** events in the
-    window are missing, so counts are lower bounds. At most 50 groups are returned.
-- Boot metrics are not per application: with an `application` filter or `group_by` application they are skipped.
-- Per-100-devices rates exist only where a denominator exists (site, application, application version).
+  - `run_saved_query`: `max_rows` default 100, max 1,000. Nexthink's synchronous execute returns at most 1,000 rows;
+    `nexthinkRowLimitReached` is true when it hit that cap, so use `export_saved_query` instead.
+  - `export_saved_query`: `max_rows` default 1,000, max 10,000. Polls every 2 s and gives up after 120 s; refuses results
+    files over 50 MB. `totalRows` is the full count in the file.
+- **Parameters:** exactly the ones the query declares, as strings of 1-200 characters, without quotes, backslashes, pipes,
+  backticks or control characters. Bad input is rejected before any call to Nexthink.
+
+### Personal data
+
+The server filters known identity columns by field name when it parses a Nexthink response
+([`pii.py`](src/nexthink_mcp/pii.py)). This applies to both execute and export results.
+
+- **Dropped:** any `user.*` field; any field that names a person (user name, UPN, email, full name, SID), including NQL
+  aliases such as `user_name` or `last_login_user_name`; and a device's public IP address.
+- **Kept:** device names, sites, locations, destination (server) IPs and counts such as the number of users with errors.
+- **Never returned:** the NQL text Nexthink sends back (`executedQuery`), because a saved query can hard-code names.
+
+This filter does not catch all personal or sensitive data. It matches field names, so an unusual alias can get through.
+Device names, locations, and destination IPs can also be sensitive. Review each query and its outputs before sharing
+access. The catalog loader refuses entries that declare a field the filter drops.
 
 ## Setup
 
-Python 3.10+. `mcp` is pinned below 2 because 2.x renamed `FastMCP`.
+Python 3.10+. Set up an approved private package source first. `mcp` is pinned below 2 because 2.x renamed `FastMCP`.
 
 ```bash
 python3.13 -m venv .venv && .venv/bin/pip install -e ".[dev]"
@@ -80,12 +73,46 @@ python3.13 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 |---|---|---|
 | `NEXTHINK_BASE_URL` | yes | API base URL, e.g. `https://<instance>.api.<region>.nexthink.cloud` |
 | `NEXTHINK_CLIENT_ID` | yes | API credential (client id) |
-| `NEXTHINK_CLIENT_SECRET` | yes | API credential (secret). Sent only to `NEXTHINK_BASE_URL` as HTTP Basic, never logged or returned |
+| `NEXTHINK_CLIENT_SECRET` | yes | API credential sent to `NEXTHINK_BASE_URL` as HTTP Basic |
 | `NEXTHINK_MCP_AUTH_TOKEN` | for HTTP | Bearer token clients must send. **HTTP refuses to start without it** |
-| `NEXTHINK_QUERY_ID_<KEY>` | no | Use a different saved-query ID for `<KEY>` (`DEVICES`, `DEVICE_COUNTS_BY_SITE`, `APP_INSTALLS`, `CRASHES`, `BOOTS`, `DEVICE_APPS`) |
+| `NEXTHINK_QUERY_CATALOG` | no | Path to a catalog JSON file. Default: the bundled `saved_queries.json` |
 
-`.env.example` lists them; `.env` is git-ignored. Nothing else is configurable by env: timeouts, retries and row limits are
-constants at the top of `client.py`.
+`.env.example` lists the settings without credentials. Use your approved secret manager for all secrets. Timeouts,
+retries and row limits are constants at the top of `client.py`. The server refuses to start if the catalog is missing
+or invalid.
+
+### Network egress
+
+The server calls `NEXTHINK_BASE_URL`. `export_saved_query` also downloads the results file from a pre-signed **AWS S3**
+URL, without the Nexthink token. Limit outbound access to the approved API and export endpoints.
+
+## Adding a saved query
+
+1. A Nexthink admin creates the query under **Administration > NQL API queries** and enables it for API use. Parameters are
+   `$name` placeholders, allowed only in `where` clauses.
+2. Replace the placeholder in `saved_queries.json`, or point `NEXTHINK_QUERY_CATALOG` at your own file. Set
+   `healthCheckQueryId` to an approved query with no parameters. Add entries with the same `queryId` and parameter names:
+
+   ```json
+   {
+     "queryId": "#crashes_for_app",
+     "name": "Crashes for one application",
+     "description": "What it returns, the time window it covers, and when to use it.",
+     "parameters": [{"name": "app", "description": "Exact application name", "example": "Example App"}],
+     "fields": ["application.name", "total_number_of_crashes"]
+   }
+   ```
+
+   The description is all the agent knows about the query, so say what it returns and over what time window. Leave
+   known personal-data fields out of `fields`; the filter is limited to known names (see [Personal data](#personal-data)).
+3. Check it against the tenant. The script runs every catalog query with its example parameters and compares fields; it
+   prints statuses, counts and field names, never row values:
+
+   ```bash
+   python scripts/validate_catalog.py --export
+   ```
+
+4. Deploy the catalog with the server. Clients must refresh their MCP connection to see new descriptions.
 
 ### Run
 
@@ -93,112 +120,50 @@ constants at the top of `client.py`.
 # stdio (Claude Desktop, MCP Inspector)
 .venv/bin/nexthink-mcp
 
-# Streamable HTTP at http://HOST:PORT/mcp  (health check: /healthz, no auth)
-NEXTHINK_MCP_AUTH_TOKEN=... .venv/bin/nexthink-mcp --transport http --host 0.0.0.0 --port 8000
+# Streamable HTTP on loopback (health check: /healthz, no auth)
+.venv/bin/nexthink-mcp --transport http --host 127.0.0.1 --port 8000
 
 # talk to it like a real client
-.venv/bin/python scripts/smoke_client.py http http://127.0.0.1:8000/mcp "$NEXTHINK_MCP_AUTH_TOKEN"
+.venv/bin/python scripts/smoke_client.py http http://127.0.0.1:8000/mcp
 ```
 
-Put TLS in front (nginx, a load balancer) for anything beyond localhost: the bearer token travels in a header.
+Set the bearer token in the environment using approved secret storage; the smoke client reads it there, not from its
+arguments. For remote use, provide TLS and appropriate network controls before exposing the service.
 
 ### OpenShift
 
-The image runs under the default `restricted` SCC (random UID, read-only root filesystem, all capabilities dropped).
-TLS ends at the OpenShift Route, so the pod needs no certificate. Manifests are in `openshift/`.
+Manifests are in `openshift/`. Use approved private sources for images and packages. Use your approved secret manager
+for `nexthink-mcp`. Set up TLS and network restrictions before deployment. The manifests have not been verified on
+a real OpenShift cluster.
 
-```bash
-oc new-project nexthink-mcp
-# build in-cluster from this repo (pushes to the internal registry as ImageStream nexthink-mcp)
-oc new-build --name nexthink-mcp --strategy docker --binary=false \
-  https://github.com/rajeev-ciroos/nexthink-mcp.git
-# optional, if Docker Hub is blocked: --build-arg BASE_IMAGE=registry.access.redhat.com/ubi9/python-312
-oc logs -f bc/nexthink-mcp
+### Azure App Service
 
-oc create secret generic nexthink-mcp \
-  --from-literal=NEXTHINK_BASE_URL=https://<instance>.api.<region>.nexthink.cloud \
-  --from-literal=NEXTHINK_CLIENT_ID=<client id> \
-  --from-literal=NEXTHINK_CLIENT_SECRET=<client secret> \
-  --from-literal=NEXTHINK_MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
-
-oc apply -f openshift/
-oc get route nexthink-mcp -o jsonpath='https://{.spec.host}/mcp{"\n"}'
-```
-
-Verified: the image builds on `python:3.13-slim` and on `ubi9/python-312`, and serves `/healthz` when run as UID
-1000650000 with `--read-only --cap-drop ALL`. Not verified on a real OpenShift cluster (the Deployment, Route and
-build commands were written to the OpenShift docs, not run). Egress through a corporate proxy: add `HTTPS_PROXY`
-(and `NO_PROXY`) as extra keys in the Secret.
+The minimal entry point in `azure/app_entry.py` starts the HTTP transport and disables its separate GET event stream.
+Provide deployment configuration, TLS, network restrictions, and secret access through your approved process.
 
 ### With the simulator (docker compose)
 
-Check out `nexthink-simulator` next to this repo, then:
+The sibling simulator implements an older API and may not support the saved-query tools. The unit tests use
+`tests/fakes.py` and do not need a live tenant.
 
-```bash
-cp .env.example .env     # set NEXTHINK_MCP_AUTH_TOKEN (openssl rand -hex 32); pick SCENARIO
-docker compose up --build
-```
+## How it talks to Nexthink
 
-The simulator listens on `127.0.0.1:8080` (ground truth for the scenario: `/_sim/state`), the MCP server on
-`127.0.0.1:8000/mcp`. The compose file is the same in both repos. Not exercised here: the images were not built in the
-environment this was written in, because no Docker daemon was running; the compose file was only validated with
-`docker compose config`.
+`src/nexthink_mcp/client.py` is the only module that knows paths, payloads, auth and row limits. Its API flows are:
 
-## Where the API assumptions live
+- **Token:** `POST {base}/api/v1/token`, client id and secret as HTTP Basic, form `grant_type=client_credentials`, no
+  scope. Cached until a minute before `expires_in`, refreshed once on a 401.
+- **Execute:** `POST {base}/api/v2/nql/execute` with `{"queryId", "parameters"?}`. The response has `data` (a list of
+  row objects), `executedQuery`, `executionDateTime` and `rows`. An unknown ID returns 404; wrong parameters return 400
+  with the detail in `_embedded.errors`, which the client passes on.
+- **Export:** `POST {base}/api/v1/nql/export` with the same body returns `{"exportId"}`. `GET
+  {base}/api/v1/nql/status/{exportId}` moves to `COMPLETED` with a `resultsFileUrl`, or `ERROR`. The results file is a
+  UTF-8 CSV on a pre-signed S3 URL. It is fetched with no token, no redirects and https only.
+- 429, 502, 503 and 504 are retried up to 3 times, honouring `Retry-After`.
 
-`src/nexthink_mcp/client.py` is the only module that knows paths, payloads, auth, NQL table/field names and row limits.
-It also owns the saved-query definitions; tools call typed methods and receive normalised dicts. If real Nexthink differs, fix
-that file (and the simulator to match), not the tools.
-
-## Unverified assumptions
-
-None of these has been checked against a real Nexthink instance. The simulator mirrors all of them, so green tests prove
-nothing about them. Each is a constant or a query in `client.py`.
-
-**Authentication and scopes**
-1. Token endpoint `POST {base}/api/v1/token` with the client id/secret as HTTP Basic and a form body
-   `grant_type=client_credentials`. **Confirmed on ExxonMobil's tenant** (authentication succeeds).
-2. **No `scope` parameter** is sent (`TOKEN_SCOPE = None`). Which permission the API credential needs is unknown.
-3. Token and NQL API share one base URL (works on ExxonMobil's tenant).
-
-**Execute (saved queries)**
-4. `POST {base}/api/v1/nql/execute` with `{"queryId": "#id"}`. **Confirmed**: raw NQL text is refused (`request.queryId:
-   must not be blank`) and a saved query ID succeeds.
-5. Parameters are sent as `{"queryId": ..., "parameters": {"name": value}}` and a saved query declares them somehow
-   (`PARAMETERS_KEY`; the simulator uses `$name`). **Unverified.** Only the optional `device_apps` query uses one.
-6. The response is `{"data": [ {column: value} ], "executionDateTime": ...}`. The keys of each row are assumed to be the
-   field names as written in the saved query (`uid`, `site.name`, ...). **Unverified**, and the likeliest thing to need a
-   fix once real rows are seen: every field mapping is in `client.py`.
-7. Synchronous limit assumed **1,000 rows** (`EXECUTE_ROW_LIMIT`); a result at that size is reported as truncated.
-8. Errors are JSON with `code`/`message`, `error`/`error_description`, `title`/`detail` or an `errors` list, else the raw
-   text; every error names the call that failed. 429/502/503/504 are retried honouring `Retry-After`.
-
-**Async export**
-9. `POST {base}/api/v1/nql/export` with the same body returns `{"exportId"}`; `GET {base}/api/v1/nql/status/{exportId}`
-   returns `status` in `SUBMITTED | IN_PROGRESS | COMPLETED | ERROR` plus `resultsFileUrl` or `errorDescription`.
-   **Unverified.** Without export working, `list_devices`, `get_device`, `list_applications`, `get_app_crashes` and
-   `summarize_experience` all fail.
-10. `resultsFileUrl` is a **pre-signed URL** (possibly another host): it is fetched **without** the bearer token
-    (`RESULTS_URL_SENDS_BEARER = False`), and only `http(s)` URLs are followed.
-11. Results are **JSON** like the execute response **or CSV** with a header row; both are parsed. In CSV every value is
-    text, so numbers are converted only for counts and boot seconds.
-12. Export limit assumed 100,000 rows; polling every 1 s, timeout 120 s.
-
-**NQL schema (what the saved queries select)**
-13. Tables: `devices`, `installations` (one row per device and application), `execution.crashes`,
-    `device_performance.boots`. Real Nexthink names and relations differ in places; event rows normally need joins.
-14. Fields used (see `DEVICE_FIELDS`, `CRASH_FIELDS`, `BOOT_FIELDS`, `INSTALL_FIELDS`): `uid`, `name`,
-    `last_logged_on_user.uid/.name`, `site.uid/.name`, `operating_system.name/.version`, `hardware.manufacturer/.model`,
-    `network.type`, `network.ip_subnet`, `last_seen`, `application.name/.publisher/.version`, `installed_at`, `time`,
-    `device.uid/.name`, `user.uid/.name`, `crash.type`, `boot.duration_s`. Real NQL usually prefixes these (`device.name`).
-    Event rows are assumed to carry the device's user, site, network type and OS version **as of the event**.
-15. A device's "user" is its last logged-on user.
-
-**Data semantics**
-16. Latency is minutes, and events are retained for at least the 30 days the saved queries look back.
-17. Event times are ISO 8601 (UTC assumed when no offset), because the `days` window is applied here.
+**Still unverified:** whether Nexthink substitutes parameter values safely (the catalog rejects risky characters anyway),
+the name of the pending export status (the client accepts `SUBMITTED` and `IN_PROGRESS`), and the real row and export
+limits for your tenant.
 
 ## Not covered
 
-Remote Actions, campaigns, alerts, web/connection/session events, and any write. Adding a table means adding fields to
-`client.py` and a method for the tool.
+Raw NQL, Remote Actions, campaigns, alerts and any write. New data means a new saved query and catalog entry, not code.

@@ -1,0 +1,12 @@
+{
+  "healthCheckQueryId": "#example_health",
+  "queries": [
+    {
+      "queryId": "#example_health",
+      "name": "Example health-check query",
+      "description": "Placeholder only. Replace with an approved saved query from your own Nexthink tenant.",
+      "parameters": [],
+      "fields": []
+    }
+  ]
+}
