@@ -1,6 +1,8 @@
 # Runs the simulator and the MCP server together. Needs both repos checked out side by side:
 #   nexthink-simulator/   nexthink-mcp/
-# Copy .env.example to .env first (it is git-ignored). Both ports are published on localhost only.
+# Setup: cp .env.simulator.example .env, then add a token: echo "NEXTHINK_MCP_AUTH_TOKEN=$(openssl rand -hex 32)" >> .env
+# (.env is git-ignored). Both ports are published on localhost only.
+# The simulator supports run_saved_query but not export_saved_query (see README, "Try it with the simulator").
 services:
   simulator:
     build: ../nexthink-simulator
@@ -24,6 +26,7 @@ services:
         condition: service_healthy
     environment:
       NEXTHINK_BASE_URL: http://simulator:8080
+      NEXTHINK_QUERY_CATALOG: /app/examples/simulator_catalog.json
       NEXTHINK_CLIENT_ID: ${NEXTHINK_CLIENT_ID:?set NEXTHINK_CLIENT_ID in .env}
       NEXTHINK_CLIENT_SECRET: ${NEXTHINK_CLIENT_SECRET:?set NEXTHINK_CLIENT_SECRET in .env}
       NEXTHINK_MCP_AUTH_TOKEN: ${NEXTHINK_MCP_AUTH_TOKEN:?set NEXTHINK_MCP_AUTH_TOKEN in .env}

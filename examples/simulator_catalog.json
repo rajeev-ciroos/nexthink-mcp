@@ -1,0 +1,82 @@
+{
+  "healthCheckQueryId": "#ciroos_device_counts_by_site",
+  "queries": [
+    {
+      "queryId": "#ciroos_device_counts_by_site",
+      "name": "Device count per site",
+      "description": "Number of devices at each site, largest first. Small result; use it to see how big each site is or to compare a site's crash or boot numbers with its size.",
+      "parameters": [],
+      "fields": [
+        "site.name",
+        "devices"
+      ]
+    },
+    {
+      "queryId": "#ciroos_devices",
+      "name": "Device inventory",
+      "description": "Every device with its site, operating system, hardware, network type and subnet, and when it was last seen, sorted by name. Use it to look up a device by name or to see which devices share a site, OS version or subnet. Fields come from the last inventory sync, so last_seen can be hours behind.",
+      "parameters": [],
+      "fields": [
+        "uid",
+        "name",
+        "site.uid",
+        "site.name",
+        "operating_system.name",
+        "operating_system.version",
+        "hardware.manufacturer",
+        "hardware.model",
+        "network.type",
+        "network.ip_subnet",
+        "last_seen"
+      ]
+    },
+    {
+      "queryId": "#ciroos_app_installs",
+      "name": "Application installs by version",
+      "description": "How many devices have each application version installed, largest first. Use it to see which versions of an application are deployed and how widely, for example during a rollout.",
+      "parameters": [],
+      "fields": [
+        "application.name",
+        "application.publisher",
+        "application.version",
+        "devices"
+      ]
+    },
+    {
+      "queryId": "#ciroos_device_apps",
+      "name": "Applications installed on one device",
+      "description": "Every application installed on one device, with publisher, version and install time, sorted by application name.",
+      "parameters": [
+        {
+          "name": "device_id",
+          "description": "The device uid, from the `uid` field of #ciroos_devices",
+          "example": "00000000-0000-0000-0000-000000000000"
+        }
+      ],
+      "fields": [
+        "application.name",
+        "application.publisher",
+        "application.version",
+        "installed_at"
+      ]
+    },
+    {
+      "queryId": "#ciroos_crashes",
+      "name": "Application crashes, last 30 days",
+      "description": "Every application crash in the last 30 days, newest first, with device, site, network type, OS version, application, version and crash type. Use it to find which application, version, site or OS is crashing. Can be large; if run_saved_query reports the row limit was hit, use export_saved_query.",
+      "parameters": [],
+      "fields": [
+        "time",
+        "device.uid",
+        "device.name",
+        "site.uid",
+        "site.name",
+        "network.type",
+        "operating_system.version",
+        "application.name",
+        "application.version",
+        "crash.type"
+      ]
+    }
+  ]
+}
