@@ -7,6 +7,7 @@ USER 0
 WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY src ./src
+COPY examples ./examples
 RUN pip install --no-cache-dir . && chgrp -R 0 /app && chmod -R g=u /app
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
 USER 1001

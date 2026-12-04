@@ -36,7 +36,8 @@ async def run(session: ClientSession) -> None:
 
 async def main() -> None:
     if len(sys.argv) == 2 and sys.argv[1] == "stdio":
-        params = StdioServerParameters(command=sys.executable, args=["-m", "nexthink_mcp.server"])
+        # stdio servers do not inherit the full environment by default; pass it so the NEXTHINK_* settings arrive
+        params = StdioServerParameters(command=sys.executable, args=["-m", "nexthink_mcp.server"], env=dict(os.environ))
         async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
             await run(s)
     elif len(sys.argv) == 3 and sys.argv[1] == "http":
